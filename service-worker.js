@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'offline-booth-assistant-' + self.registration.scope + '-';
-const CACHE_NAME = `${CACHE_PREFIX}pwa-v2`;
+const CACHE_NAME = `${CACHE_PREFIX}pwa-v3`;
 const APP_SHELL = [
   './',
   './index.html',

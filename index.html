@@ -817,7 +817,7 @@ tr:last-child td{border-bottom:none}
 .toast-btn:hover{background:rgba(255,255,255,.28)}
 </style>
 </head>
-<body>
+<body inert>
 <div id="app" class="app">
   <!-- Header -->
   <header class="header">
@@ -930,6 +930,7 @@ tr:last-child td{border-bottom:none}
         <div class="two-col">
           <select id="payment-method" class="select" aria-label="收款方式">
             <option value="微信">微信收款</option>
+            <option value="" disabled>请选择收款方式</option>
             <option value="支付宝">支付宝</option>
             <option value="现金">现金</option>
             <option value="互换免付">互换 / 免付</option>
@@ -1460,6 +1461,7 @@ tr:last-child td{border-bottom:none}
           <span class="field-label">收款方式</span>
           <select id="eo-payment" class="select">
             <option value="微信">微信收款</option>
+            <option value="" disabled>请选择收款方式</option>
             <option value="支付宝">支付宝</option>
             <option value="现金">现金</option>
             <option value="互换免付">互换 / 免付</option>
@@ -1678,8 +1680,8 @@ tr:last-child td{border-bottom:none}
   // --- Dual Storage Engine (IndexedDB + localStorage mirror) ---
   function openIDB() {
     return new Promise((resolve) => {
-      if (!window.indexedDB) return resolve(null);
       try {
+        if (!window.indexedDB) return resolve(null);
         const req = indexedDB.open(IDB_NAME, 1);
         req.onupgradeneeded = () => {
           const db = req.result;
@@ -1691,29 +1693,69 @@ tr:last-child td{border-bottom:none}
     });
   }
 
-  async function loadFromIDB() {
-    const db = await openIDB();
-    if (!db) return null;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(IDB_STORE, 'readonly');
-        const req = tx.objectStore(IDB_STORE).get('state');
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
-      } catch { resolve(null); }
-    });
+  let db = null;
+  let state;
+  let revision = '';
+  let lastUpdated = 0;
+  let pendingWrites = 0;
+  let syncRequested = false;
+  let channel;
+  try { channel = new BroadcastChannel(STORAGE_KEY); } catch { /* storage events still work */ }
+
+  const revisionOf = data => data?.revision || String(data?.updatedAt || '');
+  function newer(a, b) {
+    if (!a) return b;
+    return b && Number(b.updatedAt) > Number(a.updatedAt) ? b : a;
   }
 
-  async function saveToIDB(data) {
-    const db = await openIDB();
-    if (!db) return false;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.objectStore(IDB_STORE).put(data, 'state');
-        tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
-      } catch { resolve(false); }
+  async function readLatest() {
+    if (!db) return loadFromLS();
+    const stored = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get('state');
+      tx.oncomplete = () => resolve(req.result);
+      tx.onabort = () => reject(tx.error);
+    });
+    return newer(stored, loadFromLS());
+  }
+
+  function mirror(data) {
+    try {
+      const json = JSON.stringify(data);
+      if (json.length >= 4200000) return false;
+      localStorage.setItem(STORAGE_KEY, json);
+      return true;
+    } catch { return false; }
+  }
+
+  function persist(data, expected) {
+    if (!db) {
+      const write = () => {
+        if (revisionOf(loadFromLS()) !== expected) return 'conflict';
+        return mirror(data) ? 'saved' : 'failed';
+      };
+      return navigator.locks ? navigator.locks.request(STORAGE_KEY, write) : write();
+    }
+    // Compare and write in one transaction so simultaneous tabs cannot both win.
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get('state');
+      let conflict = false;
+      req.onsuccess = () => {
+        if (revisionOf(newer(req.result, loadFromLS())) !== expected) {
+          conflict = true;
+          return;
+        }
+        store.put(data, 'state');
+        tx.commit?.();
+      };
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => {
+        if (conflict) return resolve('conflict');
+        if (Number(loadFromLS()?.updatedAt || 0) < data.updatedAt) mirror(data);
+        resolve('saved');
+      };
     });
   }
 
@@ -1803,21 +1845,87 @@ tr:last-child td{border-bottom:none}
       })) : [],
       trash: Array.isArray(raw.trash) ? raw.trash.filter((t) => t && typeof t === 'object' && ['product', 'category', 'order'].includes(t.kind)) : []
     };
+    // Older backups may already have reused an ID after a reset. Keep live IDs first.
+    const records = [...merged.orders, ...merged.trash.filter(t => t.kind === 'order' && t.data).map(t => t.data)];
+    const reserved = new Set(records.map(o => o.id));
+    const seen = new Set();
+    for (const o of [...records.filter(o => !o.voided), ...records.filter(o => o.voided)]) {
+      if (seen.has(o.id)) {
+        o.id = nextRecordId(o.recordType, merged, reserved);
+        reserved.add(o.id);
+      }
+      seen.add(o.id);
+    }
     return merged;
   }
 
-  let state = normalizeState(loadFromLS());
-  let persistTimer = null;
+  function nextRecordId(type, data = state, reserved = null) {
+    const stock = type === 'stock';
+    const key = stock ? 'stockSeq' : 'orderSeq';
+    const prefix = stock ? 'STK-' : 'ORD-';
+    if (!Number.isSafeInteger(data[key]) || data[key] < 1) data[key] = 1;
+    let id;
+    do {
+      id = prefix + String(data[key]++).padStart(3, '0');
+    } while (reserved ? reserved.has(id) :
+      data.orders.some(o => o.id === id) || data.trash.some(t => t.kind === 'order' && t.data?.id === id));
+    return id;
+  }
+
+  function applySnapshot(data) {
+    revision = revisionOf(data);
+    lastUpdated = Number(data?.updatedAt) || 0;
+    state = normalizeState(data);
+  }
+
+  async function syncState() {
+    if (!state || pendingWrites) { syncRequested = true; return; }
+    syncRequested = false;
+    const expected = revision;
+    let latest;
+    try { latest = await readLatest(); }
+    catch { showToast('无法同步本地账本，请刷新页面后核对'); return; }
+    if (pendingWrites || expected !== revision || !latest || revisionOf(latest) === revision) return;
+    // Keep edits bound to their original revision. Retry synchronization after closing.
+    if (isSortMode || tourIndex >= 0 || document.querySelector('.modal-backdrop:not(.hidden)')) {
+      syncRequested = true;
+      return;
+    }
+    applySnapshot(latest);
+    cart = cart.filter(c => state.products.some(p => p.id === c.productId));
+    lastOrderIdForUndo = null;
+    document.getElementById('toast').classList.add('hidden');
+    renderAll();
+    if (cart.length) showToast('其他窗口已更新数据，请核对清单和金额');
+  }
+
+  let saving = Promise.resolve(true);
   function saveState() {
-    state.updatedAt = Date.now();
-    clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
-      saveToIDB(state);
-      try {
-        const json = JSON.stringify(state);
-        if (json.length < 4200000) localStorage.setItem(STORAGE_KEY, json);
-      } catch { /* IndexedDB handles large image sets */ }
-    }, 60);
+    const expected = revision;
+    state.revision = revision = uid('rev');
+    state.updatedAt = lastUpdated = Math.max(Date.now(), lastUpdated + 1);
+    const snapshot = typeof structuredClone === 'function' ? structuredClone(state) : JSON.parse(JSON.stringify(state));
+    pendingWrites++;
+    saving = (async () => {
+      let result;
+      try { result = await persist(snapshot, expected); }
+      catch { result = 'failed'; }
+      pendingWrites--;
+      if (result === 'saved') {
+        channel?.postMessage(snapshot.revision);
+        if (!pendingWrites && syncRequested) syncState();
+        return true;
+      }
+      if (!pendingWrites) {
+        document.body.inert = true;
+        alert(result === 'conflict'
+          ? '另一窗口已更新账本。本次操作未保存，将重新载入最新数据，请核对后重试。'
+          : '本次操作未保存。请检查浏览器存储空间和权限，重新载入后核对账本。');
+        location.reload();
+      }
+      return false;
+    })();
+    return saving;
   }
 
   // --- Ephemeral UI State ---
@@ -1865,6 +1973,11 @@ tr:last-child td{border-bottom:none}
   }
 
   function showToast(msg, undoOrderId = null) {
+    if (pendingWrites) {
+      const task = saving;
+      task.then(ok => { if (ok && task === saving) showToast(msg, undoOrderId); });
+      return;
+    }
     const el = document.getElementById('toast');
     document.getElementById('toast-msg').textContent = msg;
     const undoBtn = document.getElementById('toast-undo');
@@ -1879,6 +1992,7 @@ tr:last-child td{border-bottom:none}
   function closeModal(id) {
     if (id === 'modal-restock') editingStockRecordId = null;
     document.getElementById(id).classList.add('hidden');
+    if (syncRequested) syncState();
   }
 
   // --- Interactive Image Cropper (320x320 Canvas) ---
@@ -2571,6 +2685,18 @@ tr:last-child td{border-bottom:none}
     cart = merged;
   }
 
+  function syncPayment(id, free) {
+    const select = document.getElementById(id);
+    select.disabled = free;
+    select.querySelector('[value="互换免付"]').disabled = !free;
+    if (free) {
+      if (select.value !== '互换免付') select.dataset.paid = select.value;
+      select.value = '互换免付';
+    } else if (select.value === '互换免付') {
+      select.value = select.dataset.paid || '';
+    }
+  }
+
   function renderCart() {
     document.querySelectorAll('.mode-bar [data-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.mode === cartMode);
@@ -2667,6 +2793,7 @@ tr:last-child td{border-bottom:none}
     }
 
     const t = computeCartTotals();
+    syncPayment('payment-method', cart.length ? t.actual === 0 : cartMode === 'exchange');
     document.getElementById('cart-count').textContent = t.totalQty + ' 件';
     document.getElementById('cart-subtotal').textContent = '¥' + fmtMoney(t.orig);
     document.getElementById('cart-deduct-row').classList.toggle('hidden', t.deduct <= 0);
@@ -2706,6 +2833,10 @@ tr:last-child td{border-bottom:none}
     const note = document.getElementById('order-note').value.trim();
     const payment = t.actual === 0 ? '互换免付' : document.getElementById('payment-method').value;
 
+    if (t.actual > 0 && (!payment || payment === '互换免付')) {
+      showToast('请选择实际收款方式');
+      return;
+    }
     const orderItems = cart.map((c) => {
       const p = state.products.find((x) => x.id === c.productId);
       if (c.mode === 'sale') p.sold += c.qty;
@@ -2714,7 +2845,7 @@ tr:last-child td{border-bottom:none}
       return { productId: p.id, name: p.name, price: p.price, qty: c.qty, mode: c.mode };
     });
 
-    const id = 'ORD-' + String(state.orderSeq++).padStart(3, '0');
+    const id = nextRecordId('order');
     state.orders.unshift({
       id,
       time: nowTimeStr(),
@@ -2738,14 +2869,25 @@ tr:last-child td{border-bottom:none}
     showToast(`已入账 ${id}（实收 ¥${fmtMoney(t.actual)}），库存已更新`, id);
   }
 
+  // A deleted product remains linked to its ledger until permanently removed.
+  function ledgerProduct(id) {
+    return state.products.find(p => p.id === id) ||
+      state.trash.find(t => t.kind === 'product' && t.data?.id === id)?.data;
+  }
+
   function voidOrder(orderId) {
     const ord = state.orders.find((o) => o.id === orderId);
     if (!ord || ord.voided) return;
     if (ord.recordType === 'stock') {
-      const p = state.products.find((x) => x.id === ord.productId);
+      const p = ledgerProduct(ord.productId);
       if (p) {
         const outTotal = p.sold + p.exchanged + p.gift;
-        p.initial = Math.max(outTotal, p.initial - (Number(ord.delta) || 0));
+        const next = p.initial - ord.delta;
+        if (next < outTotal) {
+          showToast('该批库存已部分出库，无法全部撤销。请先核对相关出库记录');
+          return;
+        }
+        p.initial = next;
       }
       ord.voided = true;
       saveState();
@@ -2755,7 +2897,7 @@ tr:last-child td{border-bottom:none}
     }
     ord.voided = true;
     for (const item of ord.items) {
-      const p = state.products.find((x) => x.id === item.productId);
+      const p = ledgerProduct(item.productId);
       if (!p) continue;
       if (item.mode === 'sale') p.sold = Math.max(0, p.sold - item.qty);
       else if (item.mode === 'exchange') p.exchanged = Math.max(0, p.exchanged - item.qty);
@@ -2775,7 +2917,7 @@ tr:last-child td{border-bottom:none}
 
   function recordStockAdjustment(p, action, delta, beforeRem, afterRem, note) {
     if (!delta) return null;
-    const id = 'STK-' + String(state.stockSeq++).padStart(3, '0');
+    const id = nextRecordId('stock');
     state.orders.unshift({
       id,
       recordType: 'stock',
@@ -2890,6 +3032,7 @@ tr:last-child td{border-bottom:none}
     isSortMode = false;
     sortDraftIds = [];
     renderInventory();
+    if (syncRequested) syncState();
   }
 
   function updateSortIndices(listEl) {
@@ -3214,82 +3357,61 @@ tr:last-child td{border-bottom:none}
     openModal('modal-restock');
   }
 
+  function restockPlan(p, rec) {
+    const val = Math.max(0, Math.floor(Number(document.getElementById('rs-amount').value) || 0));
+    const before = remainingOf(p);
+    // Reverse the old adjustment algebraically, even if those units have since left stock.
+    const base = before - (rec?.delta || 0);
+    let after = restockMode === 'set' ? val : base + (restockMode === 'add' ? val : -val);
+    if (!rec) after = Math.max(0, after);
+    const delta = after - base;
+    const invalid = after < 0 || (rec && rec.beforeRem + delta < 0);
+    return { before, after, delta, invalid };
+  }
+
   function renderRestockModal() {
     const p = state.products.find((x) => x.id === restockTargetId);
     if (!p) return;
     document.querySelectorAll('[data-rmode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.rmode === restockMode);
     });
-    const val = Math.max(0, Math.floor(Number(document.getElementById('rs-amount').value) || 0));
-    const rec = editingStockRecordId ? state.orders.find((o) => o.id === editingStockRecordId) : null;
-    const baseRem = rec ? Math.max(0, remainingOf(p) - (Number(rec.delta) || 0)) : remainingOf(p);
-    let next = baseRem;
-    if (restockMode === 'add') {
-      document.getElementById('rs-label').textContent = '本次补充入库数量（可手动输入任意数）';
-      next = baseRem + val;
-    } else if (restockMode === 'sub') {
-      document.getElementById('rs-label').textContent = '本次盘点扣减数量';
-      next = Math.max(0, baseRem - val);
-    } else {
-      document.getElementById('rs-label').textContent = '直接设定当前剩余库存为';
-      next = val;
-    }
-    document.getElementById('rs-preview').innerHTML = `${remainingOf(p)} 件 → <span style="color:var(--primary-ink)">${next} 件</span>`;
+    const rec = editingStockRecordId ? state.orders.find(o => o.id === editingStockRecordId) : null;
+    const { before, after, invalid } = restockPlan(p, rec);
+    document.getElementById('rs-label').textContent = restockMode === 'add' ? '本次补充入库数量（可手动输入任意数）'
+      : restockMode === 'sub' ? '本次盘点扣减数量' : '直接设定当前剩余库存为';
+    document.getElementById('rs-preview').innerHTML = invalid
+      ? '修改后库存会出现负数，请核对出库记录或调整数量'
+      : `${before} 件 → <span style="color:var(--primary-ink)">${after} 件</span>`;
+    document.getElementById('rs-confirm-btn').disabled = Boolean(invalid);
   }
 
   function confirmRestock() {
-    const p = state.products.find((x) => x.id === restockTargetId);
+    const p = state.products.find(x => x.id === restockTargetId);
     if (!p) return;
-    const val = Math.max(0, Math.floor(Number(document.getElementById('rs-amount').value) || 0));
     const note = document.getElementById('rs-note').value.trim();
-    const outTotal = p.sold + p.exchanged + p.gift;
+    const rec = editingStockRecordId ? state.orders.find(o => o.id === editingStockRecordId && o.recordType === 'stock') : null;
+    if (editingStockRecordId && (!rec || rec.voided)) { closeModal('modal-restock'); return; }
+    const { before, after, delta, invalid } = restockPlan(p, rec);
+    if (invalid) return;
+    if (!delta) {
+      if (!rec) closeModal('modal-restock');
+      showToast(rec ? '调整数量为 0，如需取消请点撤销' : '库存数量未发生变化');
+      return;
+    }
 
-    if (editingStockRecordId) {
-      const rec = state.orders.find((o) => o.id === editingStockRecordId && o.recordType === 'stock');
-      if (!rec || rec.voided) { closeModal('modal-restock'); return; }
-      const baseInitial = Math.max(outTotal, p.initial - (Number(rec.delta) || 0));
-      const baseRem = Math.max(0, baseInitial - outTotal);
-      let nextInitial = baseInitial;
-      if (restockMode === 'add') nextInitial = baseInitial + val;
-      else if (restockMode === 'sub') nextInitial = Math.max(outTotal, baseInitial - val);
-      else nextInitial = outTotal + val;
-      const newDelta = nextInitial - baseInitial;
-      if (newDelta === 0) { showToast('调整数量为 0，如需取消请点撤销'); return; }
-      p.initial = nextInitial;
-      rec.stockAction = restockMode;
-      rec.delta = newDelta;
-      rec.beforeRem = baseRem;
-      rec.afterRem = remainingOf(p);
+    p.initial += after - before;
+    if (rec) {
+      if (rec.delta !== delta) rec.stockAction = restockMode;
+      rec.delta = delta;
+      rec.afterRem = rec.beforeRem + delta;
       rec.note = note;
       rec.editedAt = nowHM();
-      const recId = rec.id;
-      editingStockRecordId = null;
-      closeModal('modal-restock');
-      saveState();
-      renderAll();
-      showToast(`已更新库存记录 ${recId}（${newDelta > 0 ? '+' : ''}${newDelta}），当前剩余 ${remainingOf(p)} 件`);
-      return;
     }
-
-    const beforeRem = remainingOf(p);
-    let nextInitial = p.initial;
-    if (restockMode === 'add') nextInitial = p.initial + val;
-    else if (restockMode === 'sub') nextInitial = Math.max(outTotal, p.initial - val);
-    else nextInitial = outTotal + val;
-
-    const delta = nextInitial - p.initial;
-    if (delta === 0) {
-      closeModal('modal-restock');
-      showToast('库存数量未发生变化');
-      return;
-    }
-    p.initial = nextInitial;
-    const afterRem = remainingOf(p);
-    const recId = recordStockAdjustment(p, restockMode, delta, beforeRem, afterRem, note);
+    const id = rec ? rec.id : recordStockAdjustment(p, restockMode, delta, before, after, note);
     closeModal('modal-restock');
     saveState();
     renderAll();
-    showToast(`「${p.name}」库存 ${delta > 0 ? '+' : ''}${delta}（余 ${afterRem} 件），已记入记录`, recId);
+    showToast(`${rec ? '已更新' : '已新增'}库存记录 ${id}（${delta > 0 ? '+' : ''}${delta}），当前剩余 ${after} 件`, rec ? null : id);
   }
 
   // --- Quick Exchange/Gift Outbound Modal ---
@@ -3313,7 +3435,7 @@ tr:last-child td{border-bottom:none}
     if (qty > remainingOf(p)) { showToast(`库存不足，当前剩余 ${remainingOf(p)} 件`); return; }
     if (qoutType === 'exchange') p.exchanged += qty;
     else p.gift += qty;
-    const id = 'ORD-' + String(state.orderSeq++).padStart(3, '0');
+    const id = nextRecordId('order');
     const note = document.getElementById('qo-note').value.trim() || (qoutType === 'exchange' ? '快捷登记互换' : '快捷登记赠送');
     state.orders.unshift({
       id,
@@ -3334,15 +3456,42 @@ tr:last-child td{border-bottom:none}
   }
 
   // --- Orders & KPI View ---
+  // Keep stock on the current catalog but value each movement at its recorded price.
+  function salesSummary() {
+    const rows = new Map(state.products.map(p => [p.id, {
+      product: p, name: p.name, sold: 0, exchanged: 0, gift: 0, soldVal: 0, exVal: 0
+    }]));
+    for (const order of state.orders) {
+      if (order.voided || order.recordType === 'stock') continue;
+      for (const item of order.items) {
+        let row = rows.get(item.productId);
+        if (!row) {
+          row = { name: item.name, sold: 0, exchanged: 0, gift: 0, soldVal: 0, exVal: 0 };
+          rows.set(item.productId, row);
+        }
+        if (item.mode === 'sale') {
+          row.sold += item.qty;
+          row.soldVal = roundMoney(row.soldVal + item.qty * item.price);
+        } else if (item.mode === 'exchange') {
+          row.exchanged += item.qty;
+          row.exVal = roundMoney(row.exVal + item.qty * item.price);
+        } else row.gift += item.qty;
+      }
+    }
+    return [...rows.values()];
+  }
+
   function renderOrders() {
     const validTradeOrders = state.orders.filter((o) => !o.voided && o.recordType !== 'stock');
     const validStockLogs = state.orders.filter((o) => !o.voided && o.recordType === 'stock');
     const revenue = roundMoney(validTradeOrders.reduce((s, o) => s + o.actualTotal, 0));
-    const soldCount = state.products.reduce((s, p) => s + p.sold, 0);
-    const soldVal = roundMoney(state.products.reduce((s, p) => s + p.sold * p.price, 0));
-    const exCount = state.products.reduce((s, p) => s + p.exchanged, 0);
-    const exVal = roundMoney(state.products.reduce((s, p) => s + p.exchanged * p.price, 0));
-    const giftCount = state.products.reduce((s, p) => s + p.gift, 0);
+    const rows = salesSummary();
+    const sum = key => rows.reduce((total, row) => total + row[key], 0);
+    const soldCount = sum('sold');
+    const soldVal = roundMoney(sum('soldVal'));
+    const exCount = sum('exchanged');
+    const exVal = roundMoney(sum('exVal'));
+    const giftCount = sum('gift');
     const remTotal = state.products.reduce((s, p) => s + remainingOf(p), 0);
     const initTotal = state.products.reduce((s, p) => s + p.initial, 0);
 
@@ -3471,7 +3620,7 @@ tr:last-child td{border-bottom:none}
 
   // --- Edit Existing Order Modal ---
   function getMaxEditableQty(orderId, productId) {
-    const p = state.products.find((x) => x.id === productId);
+    const p = ledgerProduct(productId);
     const ord = state.orders.find((o) => o.id === orderId);
     if (!p || !ord) return 9999;
     const held = ord.items.reduce((s, i) => i.productId === productId ? s + i.qty : s, 0);
@@ -3483,13 +3632,14 @@ tr:last-child td{border-bottom:none}
     if (!ord || ord.voided) return;
     editOrderDraft = {
       id: ord.id,
-      payment: ord.payment,
       discount: ord.discount,
       note: ord.note,
       items: ord.items.map((i) => ({ ...i }))
     };
     document.getElementById('eo-title').textContent = `修改订单 ${ord.id}（${ord.time}）`;
-    document.getElementById('eo-payment').value = editOrderDraft.payment;
+    const payment = document.getElementById('eo-payment');
+    payment.dataset.paid = '';
+    payment.value = ord.payment;
     document.getElementById('eo-discount').value = editOrderDraft.discount;
     document.getElementById('eo-note').value = editOrderDraft.note;
     document.getElementById('eo-add-select').innerHTML = state.products.map((p) => {
@@ -3568,6 +3718,7 @@ tr:last-child td{border-bottom:none}
     const sale = roundMoney(editOrderDraft.items.reduce((s, i) => s + (i.mode === 'sale' ? i.price * i.qty : 0), 0));
     const disc = Math.min(sale, Math.max(0, roundMoney(editOrderDraft.discount)));
     const actual = Math.max(0, roundMoney(sale - disc));
+    syncPayment('eo-payment', actual === 0);
     document.getElementById('eo-actual').textContent = '¥' + fmtMoney(actual);
     document.getElementById('eo-orig').textContent = orig !== actual ? `(原价 ¥${fmtMoney(orig)})` : '';
     document.getElementById('eo-save-btn').disabled = editOrderDraft.items.length === 0;
@@ -3578,10 +3729,10 @@ tr:last-child td{border-bottom:none}
     const ord = state.orders.find((o) => o.id === editOrderDraft.id);
     if (!ord || ord.voided) return;
 
-    // Merge identical productId+mode lines cleanly
+    // Price changes must not reprice existing lines.
     const mergedItems = [];
     for (const item of editOrderDraft.items) {
-      const found = mergedItems.find((x) => x.productId === item.productId && x.mode === item.mode);
+      const found = mergedItems.find((x) => x.productId === item.productId && x.mode === item.mode && x.price === item.price);
       if (found) found.qty += item.qty;
       else mergedItems.push({ ...item });
     }
@@ -3598,9 +3749,20 @@ tr:last-child td{border-bottom:none}
       }
     }
 
+    const orig = roundMoney(mergedItems.reduce((s, i) => s + i.price * i.qty, 0));
+    const sale = roundMoney(mergedItems.reduce((s, i) => s + (i.mode === 'sale' ? i.price * i.qty : 0), 0));
+    const disc = Math.min(sale, Math.max(0, roundMoney(editOrderDraft.discount)));
+    const actual = Math.max(0, roundMoney(sale - disc));
+    const payment = actual === 0 ? '互换免付' : document.getElementById('eo-payment').value;
+    if (actual > 0 && (!payment || payment === '互换免付')) {
+      showToast('请先选择实际收款方式');
+      document.getElementById('eo-payment').focus();
+      return;
+    }
+
     // 1. Revert old order's inventory impact
     for (const oldItem of ord.items) {
-      const p = state.products.find((x) => x.id === oldItem.productId);
+      const p = ledgerProduct(oldItem.productId);
       if (!p) continue;
       if (oldItem.mode === 'sale') p.sold = Math.max(0, p.sold - oldItem.qty);
       else if (oldItem.mode === 'exchange') p.exchanged = Math.max(0, p.exchanged - oldItem.qty);
@@ -3609,20 +3771,15 @@ tr:last-child td{border-bottom:none}
 
     // 2. Apply new order's inventory impact
     for (const newItem of mergedItems) {
-      const p = state.products.find((x) => x.id === newItem.productId);
+      const p = ledgerProduct(newItem.productId);
       if (!p) continue;
       if (newItem.mode === 'sale') p.sold += newItem.qty;
       else if (newItem.mode === 'exchange') p.exchanged += newItem.qty;
       else p.gift += newItem.qty;
     }
 
-    const orig = roundMoney(mergedItems.reduce((s, i) => s + i.price * i.qty, 0));
-    const sale = roundMoney(mergedItems.reduce((s, i) => s + (i.mode === 'sale' ? i.price * i.qty : 0), 0));
-    const disc = Math.min(sale, Math.max(0, roundMoney(editOrderDraft.discount)));
-    const actual = Math.max(0, roundMoney(sale - disc));
-
     ord.items = mergedItems;
-    ord.payment = editOrderDraft.payment;
+    ord.payment = payment;
     ord.discount = disc;
     ord.note = editOrderDraft.note.trim();
     ord.originalTotal = orig;
@@ -3875,6 +4032,7 @@ tr:last-child td{border-bottom:none}
         `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>` +
         `<xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>` +
       `</cellXfs>` +
+      `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
       `</styleSheet>`;
 
     const entries = [
@@ -3896,21 +4054,21 @@ tr:last-child td{border-bottom:none}
       { style: 1, cells: ['制品名称', '分类', '规格', '状态', '单价', '总备货', '已售', '已互换', '赠送', '当前剩余', '售出原价小计', '互换折合原价'] }
     ];
     let sumInit = 0, sumSold = 0, sumEx = 0, sumGift = 0, sumRem = 0, sumSoldVal = 0, sumExVal = 0;
-    for (const p of state.products) {
-      const rem = remainingOf(p);
-      const soldVal = roundMoney(p.sold * p.price);
-      const exVal = roundMoney(p.exchanged * p.price);
-      sumInit += p.initial; sumSold += p.sold; sumEx += p.exchanged; sumGift += p.gift; sumRem += rem;
+    const rows = salesSummary();
+    for (const { product: p, name, sold, exchanged, gift, soldVal, exVal } of rows) {
+      const rem = p ? remainingOf(p) : 0;
+      sumInit += p?.initial || 0; sumSold += sold; sumEx += exchanged; sumGift += gift; sumRem += rem;
       sumSoldVal = roundMoney(sumSoldVal + soldVal);
       sumExVal = roundMoney(sumExVal + exVal);
       sheet1Rows.push({
         style: 0,
-        cells: [p.name, p.category, p.spec, p.active ? '上架中' : '已下架', roundMoney(p.price), p.initial, p.sold, p.exchanged, p.gift, rem, soldVal, exVal]
+        cells: [name, p?.category || '', p?.spec || '', !p ? '已删除' : p.active ? '上架中' : '已下架',
+          p ? roundMoney(p.price) : '', p?.initial ?? '', sold, exchanged, gift, p ? rem : '', soldVal, exVal]
       });
     }
     sheet1Rows.push({
       style: 2,
-      cells: ['合计', `${state.products.length} 种制品`, '', '', '', sumInit, sumSold, sumEx, sumGift, sumRem, sumSoldVal, sumExVal]
+      cells: ['合计', `${rows.length} 种制品`, '', '', '', sumInit, sumSold, sumEx, sumGift, sumRem, sumSoldVal, sumExVal]
     });
 
     // Sheet 2: 交易与互换逐笔流水
@@ -3985,6 +4143,7 @@ tr:last-child td{border-bottom:none}
       if (isSortMode) { isSortMode = false; sortDraftIds = []; }
       activeTab = b.dataset.tab;
       renderAll();
+      if (syncRequested) syncState();
     };
   });
   document.getElementById('btn-open-settings').onclick = () => {
@@ -4023,8 +4182,6 @@ tr:last-child td{border-bottom:none}
       cartMode = b.dataset.mode;
       cart.forEach((c) => { c.mode = cartMode; });
       mergeDuplicateCartLines();
-      if (cartMode !== 'sale') document.getElementById('payment-method').value = '互换免付';
-      else if (document.getElementById('payment-method').value === '互换免付') document.getElementById('payment-method').value = '微信';
       renderCart();
     };
   });
@@ -4192,7 +4349,6 @@ tr:last-child td{border-bottom:none}
     b.onclick = () => { orderFilter = b.dataset.ofilter; renderOrders(); };
   });
   document.getElementById('btn-export-xlsx-orders').onclick = exportXLSX;
-  document.getElementById('eo-payment').onchange = (e) => { if (editOrderDraft) editOrderDraft.payment = e.target.value; };
   document.getElementById('eo-discount').oninput = (e) => { if (editOrderDraft) { editOrderDraft.discount = Math.max(0, roundMoney(e.target.value)); renderEditOrderModal(); } };
   document.getElementById('eo-note').oninput = (e) => { if (editOrderDraft) editOrderDraft.note = e.target.value; };
   document.getElementById('eo-add-btn').onclick = () => {
@@ -4204,7 +4360,7 @@ tr:last-child td{border-bottom:none}
     const maxQ = getMaxEditableQty(editOrderDraft.id, pid);
     if (used >= maxQ) { showToast(`「${p.name}」库存不足（上限 ${maxQ} 件）`); return; }
     const m = p.price === 0 ? 'gift' : 'sale';
-    const existing = editOrderDraft.items.find((i) => i.productId === pid && i.mode === m);
+    const existing = editOrderDraft.items.find((i) => i.productId === pid && i.mode === m && i.price === p.price);
     if (existing) existing.qty += 1;
     else editOrderDraft.items.push({ productId: p.id, name: p.name, price: p.price, qty: 1, mode: m });
     renderEditOrderModal();
@@ -4279,7 +4435,8 @@ tr:last-child td{border-bottom:none}
     state.orders = [];
     state.orderSeq = 1;
     state.stockSeq = 1;
-    state.products.forEach((p) => { p.sold = 0; p.exchanged = 0; p.gift = 0; });
+    const removed = state.trash.filter(t => t.kind === 'product' && t.data).map(t => t.data);
+    [...state.products, ...removed].forEach(p => { p.sold = 0; p.exchanged = 0; p.gift = 0; });
     cart = [];
     saveState();
     renderAll();
@@ -4608,7 +4765,7 @@ tr:last-child td{border-bottom:none}
       const sw = navigator.serviceWorker;
       let reg = await sw.getRegistration('./');
       if ((!inspectOnly && navigator.onLine !== false) || !reg?.active) {
-        try { reg = await sw.register('./service-worker.js?v=booth-2', { scope: './' }); }
+        try { reg = await sw.register('./service-worker.js?v=booth-3', { scope: './' }); }
         catch (err) { if (!reg?.active) throw err; }
       }
       if (!reg.active) {
@@ -4671,7 +4828,7 @@ tr:last-child td{border-bottom:none}
     navigator.serviceWorker.addEventListener('controllerchange', () => registerPwa(false, true));
   }
 
-  // --- Boot: hydrate from IndexedDB if newer than localStorage ---
+  // --- Boot: compare persisted copies before creating demo data ---
   registerPwa();
   document.getElementById('btn-start-tour').onclick = startTour;
   document.getElementById('tour-skip').onclick = () => finishTour(false);
@@ -4687,15 +4844,33 @@ tr:last-child td{border-bottom:none}
     if (tourIndex >= 0 && e.key === 'Escape') finishTour(false);
   });
 
-  renderAll();
-  loadFromIDB().then((idbData) => {
-    if (idbData && Number(idbData.updatedAt) > Number(state.updatedAt)) {
-      state = normalizeState(idbData);
-      renderAll();
+  async function boot() {
+    db = await openIDB();
+    const latest = await readLatest();
+    if (!db && !latest) {
+      // Check that the fallback can actually persist data before accepting sales.
+      localStorage.setItem(STORAGE_KEY + '_probe', '1');
+      localStorage.removeItem(STORAGE_KEY + '_probe');
     }
-    if (!state.settings.tourCompleted) {
-      startTour();
-    }
+    applySnapshot(latest);
+    renderAll();
+    if (!state.settings.tourCompleted) startTour();
+    document.body.inert = false;
+    if (syncRequested) syncState();
+  }
+
+  if (channel) channel.onmessage = syncState;
+  else window.addEventListener('storage', e => { if (e.key === STORAGE_KEY && e.newValue) syncState(); });
+  window.addEventListener('pageshow', e => { if (e.persisted) syncState(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) syncState();
+  });
+  window.addEventListener('beforeunload', e => {
+    if (pendingWrites) { e.preventDefault(); e.returnValue = true; }
+  });
+  boot().catch(() => {
+    document.body.inert = false;
+    document.body.textContent = '无法读取本机账本。请检查浏览器存储权限后刷新页面，请勿清除浏览器数据。';
   });
 })();
 </script>
