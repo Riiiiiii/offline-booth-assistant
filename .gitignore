@@ -1,0 +1,15 @@
+.DS_Store
+._*
+
+# Personal booth backups and exported sales reports stay local.
+booth-backup-*.json
+booth-report-*.xlsx
+cp-booth-backup-*.json
+cp-booth-report-*.xlsx
+cp-booth-report-*.csv
+
+# Local notes and development resources stay local.
+/CHANGELOG.md
+/docs/
+/assets/
+/tests/
