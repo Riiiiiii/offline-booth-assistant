@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'offline-booth-assistant-' + self.registration.scope + '-';
-const CACHE_NAME = `${CACHE_PREFIX}pwa-v1`;
+const CACHE_NAME = `${CACHE_PREFIX}pwa-v2`;
 const APP_SHELL = [
   './',
   './index.html',
@@ -15,10 +15,42 @@ const APP_SHELL_PATHS = new Set(
   APP_SHELL.map(path => new URL(path, self.registration.scope).pathname)
 );
 
+async function precacheAll() {
+  const cache = await caches.open(CACHE_NAME);
+  await Promise.all(APP_SHELL.map(async (url) => {
+    const req = new Request(url, { cache: 'reload' });
+    const res = await fetch(req);
+    if (!res.ok) throw new Error('Failed to cache ' + url);
+    await cache.put(url, res.clone());
+  }));
+}
+
+async function verifyCache(repair) {
+  const cache = await caches.open(CACHE_NAME);
+  let missing = [];
+  for (const url of APP_SHELL) {
+    const hit = (await cache.match(url)) || (await cache.match(url, { ignoreSearch: true }));
+    if (!hit) missing.push(url);
+  }
+  if (missing.length > 0 && repair) {
+    await Promise.all(missing.map(async (url) => {
+      const res = await fetch(new Request(url, { cache: 'reload' }));
+      if (!res.ok) throw new Error('Repair failed: ' + url);
+      await cache.put(url, res.clone());
+    }));
+    missing = [];
+    for (const url of APP_SHELL) {
+      const hit = (await cache.match(url)) || (await cache.match(url, { ignoreSearch: true }));
+      if (!hit) missing.push(url);
+    }
+  }
+  return missing.length === 0;
+}
+
 self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(APP_SHELL))
+    precacheAll()
+      .catch(() => caches.open(CACHE_NAME).then(c => c.addAll(APP_SHELL)))
       .then(() => self.skipWaiting())
   );
 });
@@ -33,6 +65,18 @@ self.addEventListener('activate', event => {
       ))
       .then(() => self.clients.claim())
   );
+});
+
+self.addEventListener('message', event => {
+  const data = event.data || {};
+  if (data.type === 'check-offline') {
+    const port = event.ports && event.ports[0];
+    event.waitUntil(
+      verifyCache(Boolean(data.repair))
+        .then(ok => { if (port) port.postMessage(ok); })
+        .catch(() => { if (port) port.postMessage(false); })
+    );
+  }
 });
 
 self.addEventListener('fetch', event => {
@@ -50,6 +94,7 @@ self.addEventListener('fetch', event => {
           if (response.ok) {
             const cache = await caches.open(CACHE_NAME);
             await cache.put(request, response.clone());
+            await cache.put('./index.html', response.clone());
           }
           return response;
         })

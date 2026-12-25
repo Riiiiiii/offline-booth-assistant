@@ -1193,17 +1193,23 @@ tr:last-child td{border-bottom:none}
         <div id="trash-list" class="trash-list"></div>
       </div>
 
-      <!-- Offline & iPad PWA Install Status -->
+      <!-- Offline & PWA Install Status (iPad / iPhone / Android / Desktop) -->
       <div id="settings-card-offline" class="setting-card">
         <div class="setting-row">
           <div>
-            <div class="field-label">安装与离线状态（iPad / iPhone）</div>
-            <div id="pwa-status-desc" class="field-hint">检查离线缓存状态中...</div>
+            <div class="field-label">安装与离线（iOS / 安卓通用 PWA）</div>
+            <div id="pwa-status-desc" class="field-hint">正在核对离线页面和图标...</div>
           </div>
-          <span id="pwa-status-pill" class="badge">检测中</span>
+          <span id="pwa-status-pill" class="badge">正在检查</span>
         </div>
-        <div class="field-hint" style="line-height:1.55">
-          iPad / iPhone 请先联网用 <b>Safari</b> 打开部署后的网页，等待此处显示「缓存已就绪」，再点 Safari「分享 → 添加到主屏幕」。之后从主屏幕图标启动即可完全断网使用。
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <button type="button" id="btn-pwa-install" class="btn btn-primary btn-sm hidden">一键安装到主屏幕</button>
+          <button type="button" id="btn-pwa-retry" class="btn btn-secondary btn-sm hidden">重新准备离线缓存</button>
+        </div>
+        <div class="field-hint" style="line-height:1.6">
+          <div><b>iPad / iPhone（Safari）</b>：等待显示「缓存已就绪」→ 点「分享 → 添加到主屏幕」→ 从桌面图标启动后即可断网使用。</div>
+          <div><b>安卓手机 / 电脑（Chrome / Edge）</b>：等待显示「缓存已就绪」→ 点上方「一键安装到主屏幕」或浏览器菜单「安装应用 / 添加到主屏幕」，即可像原生 App 一样离线使用（也可直接保存单文件 HTML）。</div>
+          <div style="margin-top:3px">网页与主屏幕应用的本地数据相互独立，请先添加到主屏幕再录入正式制品或导入 JSON 备份。</div>
         </div>
       </div>
 
@@ -4523,47 +4529,150 @@ tr:last-child td{border-bottom:none}
     renderAll();
   }
 
-  // --- PWA Offline Service Worker Registration & Status ---
-  function setPwaStatus(pillText, pillClass, descText) {
-    const pill = document.getElementById('pwa-status-pill');
-    const desc = document.getElementById('pwa-status-desc');
-    if (pill) { pill.textContent = pillText; pill.className = 'badge ' + (pillClass || ''); }
-    if (desc) desc.textContent = descText;
+  // --- PWA Offline Service Worker Verification & Install (iOS + Android + Desktop) ---
+  let pwaState = 'checking';
+  let pwaRun = 0;
+  let deferredInstallPrompt = null;
+
+  function isStandalonePwa() {
+    return Boolean(window.navigator?.standalone) ||
+      (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches);
   }
 
-  function initPWA() {
-    const isStandalone = Boolean(window.navigator?.standalone) || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-    const isFile = window.location?.protocol === 'file:';
-    if (isFile) {
-      setPwaStatus('本地单文件', 'badge-sale', '当前以本地 HTML 文件直接打开，已离线运行（电脑/安卓适用）');
+  function updatePwaUI() {
+    const pill = document.getElementById('pwa-status-pill');
+    const desc = document.getElementById('pwa-status-desc');
+    const retryBtn = document.getElementById('btn-pwa-retry');
+    const installBtn = document.getElementById('btn-pwa-install');
+    if (!pill || !desc) return;
+
+    const show = (label, msg, cls = '') => {
+      pill.textContent = label;
+      pill.className = 'badge ' + cls;
+      desc.textContent = msg;
+    };
+
+    if (retryBtn) retryBtn.classList.add('hidden');
+    if (installBtn) installBtn.classList.toggle('hidden', !deferredInstallPrompt || isStandalonePwa());
+
+    if (window.location?.protocol === 'file:') {
+      show('单文件模式', '当前以本地 HTML 直接打开，已离线运行；如需主屏幕 PWA 安装请通过 HTTPS（GitHub Pages）打开。', 'badge-sale');
       return;
     }
     const isSecure = window.location?.protocol === 'https:' || window.location?.hostname === 'localhost' || window.location?.hostname === '127.0.0.1';
     if (!isSecure || !('serviceWorker' in navigator)) {
-      setPwaStatus('在线网页', '', '当前环境不支持离线缓存，请通过 HTTPS（如 GitHub Pages）打开');
+      show('不支持缓存', '请通过 HTTPS 使用较新版本的 Safari / Chrome / Edge 打开。', 'badge-exchange');
       return;
     }
-    setPwaStatus('正在缓存...', '', '正在下载离线资源，请稍候...');
-    navigator.serviceWorker.register('./service-worker.js?v=booth-1').then(async (reg) => {
-      const markReady = () => {
-        if (isStandalone) setPwaStatus('已安装 · 可离线', 'badge-sale', '已添加到主屏幕并完成离线缓存，开启飞行模式也可正常使用');
-        else setPwaStatus('缓存已就绪', 'badge-sale', '离线缓存已就绪，现在可以点击 Safari「分享 → 添加到主屏幕」');
-      };
-      if (reg.active) { markReady(); return; }
-      const sw = reg.installing || reg.waiting;
-      if (sw) {
-        sw.addEventListener('statechange', () => {
-          if (sw.state === 'activated' || sw.state === 'installed') markReady();
+    if (pwaState === 'checking') {
+      show('正在检查', '正在核对离线页面与图标缓存，请稍候...', '');
+      return;
+    }
+    if (pwaState !== 'ready') {
+      if (retryBtn) {
+        retryBtn.classList.remove('hidden');
+        retryBtn.disabled = navigator.onLine === false;
+      }
+      show(
+        '缓存未就绪',
+        navigator.onLine !== false
+          ? '离线缓存尚未完整，请点击「重新准备离线缓存」。此时关闭页面可能无法断网重开。'
+          : '尚未确认离线缓存完整，请保持页面打开并在联网后重试。',
+        'badge-void'
+      );
+      return;
+    }
+    if (navigator.onLine === false) {
+      show('离线运行中', '离线缓存已就绪，制品、库存与交易记录保存在本机。', 'badge-sale');
+      return;
+    }
+    if (isStandalonePwa()) {
+      show('已安装 · 可离线', '已添加到主屏幕并完成缓存校验，出发前建议开一次飞行模式重开确认。', 'badge-sale');
+      return;
+    }
+    show('缓存已就绪', '离线资源已完整缓存，现在可通过 Safari「分享 → 添加到主屏幕」或安卓 Chrome「安装应用」完成安装。', 'badge-sale');
+  }
+
+  async function registerPwa(repair = false, inspectOnly = false) {
+    if (!('serviceWorker' in navigator) || !/^https?:$/.test(window.location?.protocol || '')) {
+      updatePwaUI();
+      return;
+    }
+    const run = ++pwaRun;
+    const channel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+    let timer;
+    pwaState = 'checking';
+    updatePwaUI();
+
+    async function check() {
+      const sw = navigator.serviceWorker;
+      let reg = await sw.getRegistration('./');
+      if ((!inspectOnly && navigator.onLine !== false) || !reg?.active) {
+        try { reg = await sw.register('./service-worker.js?v=booth-2', { scope: './' }); }
+        catch (err) { if (!reg?.active) throw err; }
+      }
+      if (!reg.active) {
+        const worker = reg.installing || reg.waiting;
+        if (!worker) return false;
+        await new Promise((resolve, reject) => {
+          function onState() {
+            if (worker.state === 'activated' || worker.state === 'redundant') {
+              worker.removeEventListener('statechange', onState);
+              if (worker.state === 'activated') resolve();
+              else reject(new Error('SW redundant'));
+            }
+          }
+          worker.addEventListener('statechange', onState);
+          onState();
         });
       }
-      try { await navigator.serviceWorker.ready; markReady(); } catch {}
-    }).catch(() => {
-      setPwaStatus('缓存失败', 'badge-void', '离线缓存注册失败，请检查网络连接后刷新重试');
-    });
+      if (run !== pwaRun || !reg.active) return false;
+      if (!channel) return true;
+      return new Promise((resolve) => {
+        channel.port1.onmessage = (e) => resolve(e.data === true);
+        reg.active.postMessage({ type: 'check-offline', repair }, [channel.port2]);
+      });
+    }
+
+    try {
+      const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(false), 12000); });
+      const ok = await Promise.race([check(), timeout]);
+      if (run === pwaRun) pwaState = ok ? 'ready' : 'failed';
+    } catch {
+      if (run === pwaRun) pwaState = 'failed';
+    } finally {
+      clearTimeout(timer);
+      if (channel) channel.port1.close();
+      if (run === pwaRun) updatePwaUI();
+    }
+  }
+
+  document.getElementById('btn-pwa-retry').onclick = () => registerPwa(true, false);
+  document.getElementById('btn-pwa-install').onclick = async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    try { await deferredInstallPrompt.userChoice; } catch {}
+    deferredInstallPrompt = null;
+    updatePwaUI();
+  };
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    updatePwaUI();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    updatePwaUI();
+    showToast('已安装到主屏幕，之后可离线使用');
+  });
+  window.addEventListener('online', () => registerPwa(false, false));
+  window.addEventListener('offline', () => registerPwa(false, true));
+  if (window.location?.protocol !== 'file:' && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('controllerchange', () => registerPwa(false, true));
   }
 
   // --- Boot: hydrate from IndexedDB if newer than localStorage ---
-  initPWA();
+  registerPwa();
   document.getElementById('btn-start-tour').onclick = startTour;
   document.getElementById('tour-skip').onclick = () => finishTour(false);
   document.getElementById('tour-prev').onclick = () => {

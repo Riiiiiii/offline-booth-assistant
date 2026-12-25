@@ -6,22 +6,28 @@
 
 ## 开始使用
 
-| 你的设备 | 使用入口 |
+| 你的设备 | 推荐方式 |
 | --- | --- |
-| iPad、iPhone（推荐主屏幕离线版） | [用 Safari 打开在线入口](https://riiiiiii.github.io/offline-booth-assistant/) |
-| 电脑、安卓手机 | 直接访问 [在线入口](https://riiiiiii.github.io/offline-booth-assistant/)，或下载本仓库中的 [`index.html`](./index.html) 本地打开 |
+| iPad / iPhone（iOS / iPadOS） | 用 **Safari** 打开 [在线入口](https://riiiiiii.github.io/offline-booth-assistant/) → **添加到主屏幕（PWA 离线版）** |
+| 安卓手机 / 平板 | 用 **Chrome / Edge** 打开 [在线入口](https://riiiiiii.github.io/offline-booth-assistant/) → **安装应用 / 添加到主屏幕（PWA 离线版）**，或下载单个 [`index.html`](./index.html) 本地打开 |
+| 电脑（macOS / Windows） | 访问 [在线入口](https://riiiiiii.github.io/offline-booth-assistant/)（Chrome / Edge 支持安装为桌面应用），或下载 [`index.html`](./index.html) 直接双击打开 |
 
-### iPad / iPhone（添加到主屏幕离线使用）
+### iPad / iPhone（Safari PWA 离线安装）
 
-1. 首次使用时连接网络，用 **Safari** 打开上方链接 `https://riiiiiii.github.io/offline-booth-assistant/`。
-2. 点击右上角齿轮进入设置，在「安装与离线状态」中等待显示 **`缓存已就绪`**。
-3. 点击 Safari 的「分享 → **添加到主屏幕**」。
+1. 首次使用时连接网络，用 **Safari** 打开 `https://riiiiiii.github.io/offline-booth-assistant/`。
+2. 点击右上角齿轮进入设置，在「安装与离线」中等待显示 **`缓存已就绪`**（若显示未就绪，可点「重新准备离线缓存」）。
+3. 点击 Safari 的 **「分享 → 添加到主屏幕」**。
 4. 从主屏幕的 `摊主助手` 图标打开，**再录入正式制品或导入 JSON 备份**（Safari 网页与主屏幕应用各自保存本地数据）。
 5. 出发前可开启飞行模式重新打开一次，确认显示 **`已安装 · 可离线`**。
 
-### 电脑 / 安卓手机
+### 安卓手机 / 平板（同样支持 PWA 离线安装！）
 
-- 既可以直接访问在线入口离线缓存使用，也可以下载单个 [`index.html`](./index.html) 文件，用 Chrome / Edge / Safari 打开即可断网使用。
+安卓支持与 iOS 相同的 PWA 离线安装机制，而且比 iOS 更方便：
+
+1. 用 **Chrome / Edge / 三星浏览器** 打开 `https://riiiiiii.github.io/offline-booth-assistant/`。
+2. 等待「设置 → 安装与离线」显示 **`缓存已就绪`** 后，点击设置里的 **「一键安装到主屏幕」**（或点浏览器右上角菜单 `⋮ → 安装应用 / 添加到主屏幕`）。
+3. 桌面会生成独立全屏 App 图标，之后断网也能像原生应用一样直接打开使用。
+4. （备选）如果不方便走网页安装，安卓也可以直接下载仓库里的单个 [`index.html`](./index.html)，用 Chrome / Edge 打开本地文件使用。
 
 ## 主要功能
 
